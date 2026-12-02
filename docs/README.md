@@ -60,6 +60,8 @@ Copy `.env.sample` to `.env` (or export the variables directly) and fill in the 
 | `OPENAPI_KEY`                      | ❌       | –                                                              | Provide an OpenAI API key to enable automatic transcript summaries via the Responses API. Captions are uploaded temporarily and deleted once the response arrives.             |
 | `OPENAPI_MODEL`                    | ❌       | `gpt-4o-mini`                                                  | Model sent to the OpenAI responses endpoint when producing summaries.                                                                                                          |
 | `INCLUDE_TRANSCRIPTS_WITH_SUMMARY` | ❌       | `true`                                                         | When summaries are enabled, control whether the raw JSON transcript is also uploaded to Discord alongside the summary message. Setting this to `false` requires `OPENAPI_KEY`. |
+| `AUTO_JOIN_CHANNEL_IDS`            | ❌       | empty (disabled)                                               | Comma-separated voice channel IDs. When a person joins one of them and the bot is not already in a call in that server, the bot joins and starts recording. It leaves and posts the transcript and summary when the last person leaves. A bad ID stops startup. |
+| `AUTO_SWEEP_SECS`                  | ❌       | `15` (min `5`)                                                 | Seconds between checks that end an auto-join call whose channel emptied without a voice event reaching the bot. Only used when `AUTO_JOIN_CHANNEL_IDS` is set.                  |
 
 \* If `WHISPER_MODEL_PATH` is omitted but the `whisper` CLI is available, the bot assumes the model should live in `WHISPER_MODEL_DIR/ggml-<WHISPER_MODEL_NAME>.bin` and invokes the CLI with `--download-only` to fetch it. When an explicit `WHISPER_MODEL_PATH` is provided, the parent directory of that path is reused for future downloads.
 
@@ -105,10 +107,20 @@ See [`docs/PRIVACY.md`](./PRIVACY.md) for the full policy and operator obligatio
 ## Slash Commands
 
 - `/join [voice_channel]` – start listening in a channel or omit the option to join your current voice channel
-- `/leave` – disconnect and stop captioning
+- `/leave` – disconnect, stop captioning, and post the transcript and summary
+- `/stop` – stop recording and post the transcript and summary, but stay in the voice channel
+- `/start [title]` – start a new recording in the channel the bot is in, or in your channel if the bot is not connected
 - `/ping` – lightweight health check
 
-Caption sessions are rewritten into JSON under `CAPTION_OUTPUT_DIR` using the schema emitted by `src/captions/json.rs` (files look like `<guild>_<channel>_<timestamp>[_slug].json`). Each entry includes timestamps, speaker metadata (real names or numeric placeholders), and the transcribed comment. `/leave` uploads the finished file back to the invoking channel when possible.
+Caption sessions are rewritten into JSON under `CAPTION_OUTPUT_DIR` using the schema emitted by `src/captions/json.rs` (files look like `<guild>_<channel>_<timestamp>[_slug].json`). Each entry includes timestamps, speaker metadata (real names or numeric placeholders), and the transcribed comment. `/leave` and `/stop` upload the finished file to the text channel where the recording was started (for auto-join, the voice channel's own text chat) when possible.
+
+## Auto-join
+
+Set `AUTO_JOIN_CHANNEL_IDS` to have the bot record without a slash command. When a person (not a bot) enters a listed channel and the bot is not in a call in that server, it joins and starts recording. When no people remain, it leaves and posts the transcript and summary in that voice channel's text chat. The bot needs View Channel and Send Messages there, plus Attach Files for the transcript upload.
+
+Only calls that auto-join started are ended automatically. A recording started with `/join` or `/start` keeps running until `/stop` or `/leave`, even if the channel empties. After `/stop` the bot stays connected without recording; auto-join does not restart it while people remain, and the bot leaves when the channel empties.
+
+Auto-join is off by default. Tell people in a watched channel that the call is recorded.
 
 ## Transcript Summaries
 

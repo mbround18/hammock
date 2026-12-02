@@ -49,10 +49,28 @@ pub struct CaptionPipelineConfig {
     pub roster: Arc<VoiceRoster>,
 }
 
+/// Handle to a running caption pipeline, used to flush buffered audio when a segment ends.
+#[derive(Clone)]
+pub struct CaptionPipeline {
+    aggregator: Arc<AudioAggregator>,
+}
+
+impl CaptionPipeline {
+    /// Sends every partly filled audio buffer to the transcriber, so a segment that ends between
+    /// two Whisper chunks loses nothing. Buffers are emptied as they are sent, so nothing is
+    /// transcribed twice.
+    pub async fn flush_all(&self) {
+        let ssrcs: Vec<u32> = self.aggregator.buffers.iter().map(|e| *e.key()).collect();
+        for ssrc in ssrcs {
+            self.aggregator.flush_stream(ssrc).await;
+        }
+    }
+}
+
 pub async fn attach_caption_pipeline(
     call: &Arc<Mutex<Call>>,
     config: CaptionPipelineConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CaptionPipeline> {
     let guild_id = config.guild_id;
     let channel_id = config.channel_id;
 
@@ -61,6 +79,8 @@ pub async fn attach_caption_pipeline(
     let handler = CaptionReceiver::new(Arc::clone(&aggregator));
 
     let mut call_guard = call.lock().await;
+    // Drop receivers left by an earlier segment so audio is never handled twice.
+    call_guard.remove_all_global_events();
     debug!(
         "[DIAG] attach_caption_pipeline: Adding global events for guild {:?} channel {:?}",
         guild_id, channel_id
@@ -75,7 +95,7 @@ pub async fn attach_caption_pipeline(
         .map(|e| (*e.key(), *e.value()))
         .collect();
     debug!("[DIAG] Initial SSRC map: {:?}", map_snapshot);
-    Ok(())
+    Ok(CaptionPipeline { aggregator })
 }
 
 #[derive(Clone)]

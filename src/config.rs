@@ -23,6 +23,8 @@ pub struct BotConfig {
     pub openai_model: String,
     pub include_transcripts_with_summary: bool,
     pub http_bind_addr: SocketAddr,
+    /// Voice channels that start a recording when a person joins. Empty disables auto-join.
+    pub auto_join_channel_ids: Vec<u64>,
 }
 
 impl BotConfig {
@@ -91,6 +93,10 @@ impl BotConfig {
             .parse()
             .context("Invalid HTTP_BIND_ADDR value")?;
 
+        let auto_join_channel_ids = crate::autojoin::parse_channel_ids(
+            &env::var("AUTO_JOIN_CHANNEL_IDS").unwrap_or_default(),
+        )?;
+
         if openai_api_key.is_none() && !include_transcripts_with_summary {
             bail!(
                 "INCLUDE_TRANSCRIPTS_WITH_SUMMARY=false requires OPENAPI_KEY; summary-only flow is not possible without an OpenAI key"
@@ -114,6 +120,7 @@ impl BotConfig {
             openai_model,
             include_transcripts_with_summary,
             http_bind_addr,
+            auto_join_channel_ids,
         })
     }
 
