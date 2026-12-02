@@ -250,6 +250,13 @@ impl BotState {
 async fn main() -> anyhow::Result<()> {
     dotenv().ok();
 
+    // rustls 0.23 panics at the first TLS use when both the ring and aws-lc-rs backends are
+    // compiled in (reqwest and songbird pull in one each) and no default provider is chosen.
+    // The first voice connection hits that panic, so choose ring once, before anything uses TLS.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow!("a rustls crypto provider was already installed"))?;
+
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let allow_udp_errors = env::var("ALLOW_SONGBIRD_UDP_ERRORS").ok().as_deref() == Some("1");
     let udp_rx_filter = tracing_subscriber::filter::FilterFn::new(move |meta| {
