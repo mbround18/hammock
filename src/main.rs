@@ -1,5 +1,7 @@
+mod autojoin;
 mod captions;
 mod config;
+mod session;
 mod summaries;
 mod telemetry;
 mod transcription;
@@ -26,13 +28,14 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 use crate::{
     captions::{CaptionSink, SessionSummary},
     config::BotConfig,
+    session::{FinishIo, FinishOutcome, SessionInfo, Sessions, finish_session},
     summaries::OpenAiSummarizer,
     telemetry::{AppMetrics, InviteTracker, spawn_http_server},
     transcription::{TranscriptionHandle, spawn_worker},
     utils::resolve_user_name,
     voice::{
-        CaptionPipelineConfig, SpeakerUpdateReceiver, SpeakerUpdateSender, attach_caption_pipeline,
-        roster::VoiceRoster, speaker_update_channel,
+        CaptionPipeline, CaptionPipelineConfig, SpeakerUpdateReceiver, SpeakerUpdateSender,
+        attach_caption_pipeline, roster::VoiceRoster, speaker_update_channel,
     },
 };
 use serenity::{
@@ -63,6 +66,23 @@ type CallLock = Arc<tokio::sync::Mutex<Call>>;
 const WHISPER_CPP_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 const INVITE_SCOPES: &str = "bot%20applications.commands";
 const ENTRY_SOUND_TIMEOUT: Duration = Duration::from_secs(30);
+/// A join that never completes would hold the per-guild lock forever, so bound it.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+const LEAVE_VOICE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a finishing session waits for queued transcription before closing the file.
+const TRANSCRIBE_DRAIN_LIMIT: Duration = Duration::from_secs(120);
+const DEFAULT_SWEEP_SECS: u64 = 15;
+const MIN_SWEEP_SECS: u64 = 5;
+
+/// Seconds between empty-channel sweeps: `AUTO_SWEEP_SECS`, default 15, never below 5.
+/// The sweep reads only the gateway cache and local state, so a short interval costs no API calls.
+fn parse_sweep_interval(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SWEEP_SECS)
+        .max(MIN_SWEEP_SECS);
+    Duration::from_secs(secs)
+}
 
 pub struct BotState {
     chunk_samples: usize,
@@ -76,6 +96,17 @@ pub struct BotState {
     summarizer: Option<OpenAiSummarizer>,
     include_transcripts_with_summary: bool,
     active_calls: DashMap<GuildId, ChannelId>,
+    /// Voice channels that start a recording when a person joins. Empty disables auto-join.
+    auto_join_channels: Vec<u64>,
+    /// Calls that auto-join started. Only these are ended automatically while still recording.
+    auto_calls: DashMap<GuildId, ChannelId>,
+    /// Serializes joins, leaves and finishes per guild.
+    guild_locks: DashMap<GuildId, Arc<tokio::sync::Mutex<()>>>,
+    pipelines: DashMap<GuildId, CaptionPipeline>,
+    /// Recording sessions, with the text channel each one reports to.
+    sessions: Sessions,
+    /// Segments recorded since the bot joined this guild's voice channel, for file naming.
+    segments: DashMap<GuildId, u32>,
     voice_rosters: DashMap<GuildId, Arc<VoiceRoster>>,
     metrics: Arc<AppMetrics>,
 }
@@ -91,6 +122,7 @@ struct BotStateConfig {
     entry_sound_volume: f32,
     summarizer: Option<OpenAiSummarizer>,
     include_transcripts_with_summary: bool,
+    auto_join_channels: Vec<u64>,
     metrics: Arc<AppMetrics>,
 }
 
@@ -107,6 +139,7 @@ impl BotState {
             entry_sound_volume,
             summarizer,
             include_transcripts_with_summary,
+            auto_join_channels,
             metrics,
         } = config;
         Self {
@@ -121,6 +154,12 @@ impl BotState {
             summarizer,
             include_transcripts_with_summary,
             active_calls: DashMap::new(),
+            auto_join_channels,
+            auto_calls: DashMap::new(),
+            guild_locks: DashMap::new(),
+            pipelines: DashMap::new(),
+            sessions: Sessions::default(),
+            segments: DashMap::new(),
             voice_rosters: DashMap::new(),
             metrics,
         }
@@ -147,6 +186,10 @@ impl BotState {
             .entry(guild_id)
             .or_insert_with(|| Arc::new(VoiceRoster::new(guild_id)))
             .clone()
+    }
+
+    fn guild_lock(&self, guild_id: GuildId) -> Arc<tokio::sync::Mutex<()>> {
+        self.guild_locks.entry(guild_id).or_default().clone()
     }
 
     fn track_call(&self, guild_id: GuildId, channel_id: ChannelId) {
@@ -213,7 +256,7 @@ impl BotState {
     }
 
     async fn handle_voice_state_update(
-        &self,
+        self: &Arc<Self>,
         ctx: &serenity::Context,
         old: Option<&serenity::model::prelude::VoiceState>,
         new: &serenity::model::prelude::VoiceState,
@@ -224,15 +267,32 @@ impl BotState {
         else {
             return;
         };
+        let bot_id = ctx.cache.current_user().id;
+        if new.user_id == bot_id {
+            // The bot was disconnected or moved out of the recording channel (kicked, channel
+            // deleted, Discord dropped the voice session). Finish the session it left behind.
+            if let Some(session) = self.sessions.get(guild_id)
+                && new.channel_id != Some(session.voice_channel)
+            {
+                tracing::info!(%guild_id, "Bot left its recording channel; finishing the session");
+                tokio::spawn(finish_locked(Arc::clone(self), ctx.clone(), guild_id, true));
+            }
+            return;
+        }
+
+        if !self.auto_join_channels.is_empty() && !is_bot_state(new) {
+            tokio::spawn(auto_reconcile(
+                Arc::clone(self),
+                ctx.clone(),
+                guild_id,
+                new.channel_id,
+            ));
+        }
+
         let Some(call_channel) = self.active_calls.get(&guild_id).map(|entry| *entry.value())
         else {
             return;
         };
-
-        let bot_id = ctx.cache.current_user().id;
-        if new.user_id == bot_id {
-            return;
-        }
 
         let roster = self.roster(guild_id);
         let old_channel = old.and_then(|state| state.channel_id);
@@ -309,6 +369,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::info!("OpenAI summaries disabled (OPENAPI_KEY not set)");
     }
+    if config.auto_join_channel_ids.is_empty() {
+        tracing::info!("Auto-join disabled (AUTO_JOIN_CHANNEL_IDS not set)");
+    } else {
+        tracing::info!(channels = ?config.auto_join_channel_ids, "Auto-join enabled");
+    }
     let data = Arc::new(BotState::new(BotStateConfig {
         chunk_samples: config.chunk_samples(),
         sample_rate: config.sample_rate,
@@ -320,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
         entry_sound_volume: config.entry_sound_volume,
         summarizer,
         include_transcripts_with_summary: config.include_transcripts_with_summary,
+        auto_join_channels: config.auto_join_channel_ids.clone(),
         metrics: Arc::clone(&metrics),
     }));
 
@@ -344,7 +410,7 @@ async fn main() -> anyhow::Result<()> {
 
     let framework = poise::Framework::builder()
         .options(FrameworkOptions {
-            commands: vec![join(), leave(), ping()],
+            commands: vec![join(), leave(), stop(), start(), ping()],
             event_handler: |framework, event| {
                 Box::pin(async move {
                     if let serenity::FullEvent::VoiceStateUpdate { old, new } = event {
@@ -368,6 +434,9 @@ async fn main() -> anyhow::Result<()> {
             let invite_tracker = invite_tracker.clone();
             Box::pin(async move {
                 tracing::info!("{} is connected", ready.user.name);
+                if !data.auto_join_channels.is_empty() {
+                    tokio::spawn(auto_sweep(Arc::clone(&data), ctx.clone()));
+                }
                 if let Some(rx) = speaker_rx.lock().unwrap().take() {
                     tokio::spawn(run_presence_task(ctx.clone(), rx));
                 }
@@ -426,21 +495,60 @@ async fn join(
         return Ok(());
     };
 
-    let Some(manager) = songbird::get(ctx.serenity_context()).await else {
-        ctx.say("Voice client not initialised").await?;
-        return Ok(());
+    let state = Arc::clone(ctx.data());
+    let lock = state.guild_lock(guild_id);
+    let _guard = lock.lock().await;
+    let (_, response) = start_listening(
+        &state,
+        ctx.serenity_context(),
+        guild_id,
+        target_channel,
+        ctx.channel_id(),
+        session_title,
+    )
+    .await;
+    ctx.say(response).await?;
+
+    Ok(())
+}
+
+/// Joins `target_channel`, arms the caption pipeline and opens a session file.
+/// `text_channel` is where the transcript and summary are posted when the session ends.
+/// Shared by `/join`, `/start` and auto-join; callers hold the guild lock. Returns whether a call
+/// is now tracked, and the message to post.
+async fn start_listening(
+    state: &Arc<BotState>,
+    sctx: &serenity::Context,
+    guild_id: GuildId,
+    target_channel: ChannelId,
+    text_channel: ChannelId,
+    session_title: Option<String>,
+) -> (bool, String) {
+    let Some(manager) = songbird::get(sctx).await else {
+        return (false, "Voice client not initialised".to_string());
     };
     let manager = manager.clone();
 
-    let handler_lock = match manager.join(guild_id, target_channel).await {
-        Ok(lock) => lock,
-        Err(err) => {
-            ctx.say(format!("Failed to join: {err:?}")).await?;
-            return Ok(());
+    let handler_lock = match timeout(JOIN_TIMEOUT, manager.join(guild_id, target_channel)).await {
+        Ok(Ok(lock)) => lock,
+        Ok(Err(err)) => return (false, format!("Failed to join: {err:?}")),
+        Err(_) => {
+            return (
+                false,
+                format!("Failed to join: timed out after {JOIN_TIMEOUT:?}"),
+            );
         }
     };
 
-    let state = Arc::clone(ctx.data());
+    // Segments after the first in one stay get a "part N" title so each file name is distinct
+    // even when /stop and /start happen within the same second.
+    let segment = {
+        let mut entry = state.segments.entry(guild_id).or_insert(0);
+        *entry += 1;
+        *entry
+    };
+    let session_title = session_title.or_else(|| (segment > 1).then(|| format!("part {segment}")));
+
     let entry_sound_path = state.entry_sound_path.clone();
     let entry_sound_volume = state.entry_sound_volume();
     if let Err(err) = play_entry_sound(&handler_lock, &entry_sound_path, entry_sound_volume).await {
@@ -450,11 +558,9 @@ async fn join(
         tracing::warn!(?err, "Failed to self-mute after joining");
     }
 
-    let roster = state
-        .prepare_roster(ctx.serenity_context(), guild_id, target_channel)
-        .await;
+    let roster = state.prepare_roster(sctx, guild_id, target_channel).await;
 
-    if let Err(err) = attach_caption_pipeline(
+    match attach_caption_pipeline(
         &handler_lock,
         CaptionPipelineConfig {
             guild_id,
@@ -463,7 +569,7 @@ async fn join(
             sample_rate: state.sample_rate,
             transcriber: state.transcriber.clone(),
             speaker_updates: Some(state.speaker_updates()),
-            ctx: ctx.serenity_context().clone(),
+            ctx: sctx.clone(),
             caption_sink: state.caption_sink.clone(),
             silence_flush: state.chunk_duration,
             roster,
@@ -471,29 +577,37 @@ async fn join(
     )
     .await
     {
-        ctx.say(format!("Failed to arm caption pipeline: {err:?}"))
-            .await?;
-    } else {
-        state.track_call(guild_id, target_channel);
-        if let Err(err) =
-            state
-                .caption_sink
-                .start_session(guild_id, target_channel, session_title.clone())
-        {
-            tracing::error!(?err, "Failed to initialise caption session file");
-            ctx.say("Joined, but failed to prepare the caption log on disk")
-                .await?;
-        } else {
-            let mut response = format!("Listening in {}", target_channel.mention());
-            state.metrics.record_session_started();
-            if let Some(title) = session_title.as_ref() {
-                response.push_str(&format!(" — notes titled \"{}\"", title));
-            }
-            ctx.say(response).await?;
+        Ok(pipeline) => {
+            state.pipelines.insert(guild_id, pipeline);
         }
+        Err(err) => return (false, format!("Failed to arm caption pipeline: {err:?}")),
     }
 
-    Ok(())
+    state.track_call(guild_id, target_channel);
+    state.sessions.begin(
+        guild_id,
+        SessionInfo {
+            voice_channel: target_channel,
+            text_channel,
+        },
+    );
+    if let Err(err) =
+        state
+            .caption_sink
+            .start_session(guild_id, target_channel, session_title.clone())
+    {
+        tracing::error!(?err, "Failed to initialise caption session file");
+        return (
+            true,
+            "Joined, but failed to prepare the caption log on disk".to_string(),
+        );
+    }
+    let mut response = format!("Listening in {}", target_channel.mention());
+    state.metrics.record_session_started();
+    if let Some(title) = session_title.as_ref() {
+        response.push_str(&format!(" — notes titled \"{}\"", title));
+    }
+    (true, response)
 }
 
 async fn play_entry_sound(call_lock: &CallLock, path: &Path, volume: f32) -> anyhow::Result<()> {
@@ -573,88 +687,423 @@ async fn leave(ctx: BotContext<'_>) -> Result<(), Error> {
     ctx.defer().await?;
 
     let state = Arc::clone(ctx.data());
-    let Some(manager) = songbird::get(ctx.serenity_context()).await else {
-        ctx.say("Voice client not initialised").await?;
+    if let Some(text) = state.sessions.finishing_text_channel(guild_id) {
+        ctx.say(already_finishing(text)).await?;
+        return Ok(());
+    }
+    let lock = state.guild_lock(guild_id);
+    let _guard = lock.lock().await;
+    let io = LiveFinish::new(&state, ctx.serenity_context());
+    finish_session(&io, &state.sessions, guild_id, true).await;
+    ctx.say("Left voice channel").await?;
+
+    Ok(())
+}
+
+fn already_finishing(text_channel: ChannelId) -> String {
+    format!(
+        "The recording has ended and is being transcribed. The transcript and summary will be posted in {}.",
+        text_channel.mention()
+    )
+}
+
+/// Stops recording and transcribing but keeps the bot in the voice channel.
+#[poise::command(slash_command, guild_only)]
+async fn stop(ctx: BotContext<'_>) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let manager = manager.clone();
 
-    match manager.remove(guild_id).await {
-        Ok(_) => {
-            ctx.say("Left voice channel").await?;
-            state.speaker_updates.clear();
-            state.clear_roster(guild_id).await;
-            let (transcript_summary, had_session) =
-                if let Some(channel) = state.take_call_channel(guild_id) {
-                    let summary = match state.caption_sink.end_session(guild_id, channel) {
-                        Ok(summary) => summary,
-                        Err(err) => {
-                            tracing::error!(?err, "Failed to finalize caption session");
-                            None
-                        }
-                    };
-                    (summary, true)
-                } else {
-                    (None, false)
-                };
+    ctx.defer().await?;
 
-            if had_session {
-                state.metrics.record_session_completed();
-            }
-
-            if let Some(summary) = transcript_summary {
-                let label = transcript_label(&summary);
-                let summarizer = state.summarizer();
-                let should_upload_transcript =
-                    summarizer.is_none() || state.include_transcripts_with_summary();
-
-                if should_upload_transcript {
-                    match std::fs::read_to_string(&summary.file_path) {
-                        Ok(contents) => {
-                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) {
-                                let minified = serde_json::to_string(&json).unwrap_or(contents);
-                                use poise::{CreateReply, serenity_prelude::CreateAttachment};
-                                let filename = format!("{}.json", label);
-                                let message = format!("{} ({})", label, summary.duration_hms());
-                                ctx.send(CreateReply::default().content(message).attachment(
-                                    CreateAttachment::bytes(minified.into_bytes(), filename),
-                                ))
-                                .await?;
-                            } else {
-                                tracing::warn!("Failed to parse caption JSON before upload");
-                            }
-                        }
-                        Err(err) => {
-                            tracing::error!(?err, "Failed reading caption file for upload")
-                        }
-                    }
-                } else {
-                    tracing::info!(
-                        %label,
-                        "Skipping transcript upload because INCLUDE_TRANSCRIPTS_WITH_SUMMARY is disabled"
-                    );
-                }
-
-                if let Some(summarizer) = summarizer {
-                    match summarizer
-                        .summarize_transcript(&summary.file_path, &label)
-                        .await
-                    {
-                        Ok(text) => {
-                            let content = format!("Summary for {}:\n{}", label, text);
-                            ctx.say(content).await?;
-                        }
-                        Err(err) => tracing::error!(?err, "OpenAI transcript summary failed"),
-                    }
-                }
-            }
+    let state = Arc::clone(ctx.data());
+    if let Some(text) = state.sessions.finishing_text_channel(guild_id) {
+        ctx.say(already_finishing(text)).await?;
+        return Ok(());
+    }
+    let lock = state.guild_lock(guild_id);
+    let _guard = lock.lock().await;
+    match autojoin::plan_stop(current_phase(&state, ctx.serenity_context(), guild_id).await) {
+        autojoin::StopPlan::NotConnected => {
+            ctx.say("I'm not in a voice channel.").await?;
         }
-        Err(err) => {
-            ctx.say(format!("Failed to leave: {err}")).await?;
+        autojoin::StopPlan::NotRecording => {
+            ctx.say("I'm not recording. Use /start to begin a new segment.")
+                .await?;
+        }
+        autojoin::StopPlan::Finish => {
+            let io = LiveFinish::new(&state, ctx.serenity_context());
+            finish_session(&io, &state.sessions, guild_id, false).await;
+            ctx.say(
+                "Stopped recording. I'm still in the voice channel. Use /start to record again.",
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts a new recording segment in the channel the bot is in, or in yours if it is not connected.
+#[poise::command(slash_command, guild_only)]
+async fn start(
+    ctx: BotContext<'_>,
+    #[description = "Optional title for the generated notes"] title: Option<String>,
+) -> Result<(), Error> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+
+    ctx.defer().await?;
+
+    let state = Arc::clone(ctx.data());
+    let session_title = title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let lock = state.guild_lock(guild_id);
+    let _guard = lock.lock().await;
+    let caller_channel = current_voice_channel(ctx.serenity_context(), guild_id, ctx.author().id)
+        .await
+        .map(ChannelId::get);
+    let phase = current_phase(&state, ctx.serenity_context(), guild_id).await;
+    match autojoin::plan_start(phase, caller_channel) {
+        autojoin::StartPlan::AlreadyRecording => {
+            ctx.say("Already recording. Use /stop to end this segment.")
+                .await?;
+        }
+        autojoin::StartPlan::NeedVoiceChannel => {
+            ctx.say("I'm not in a voice channel. Join one first, then run /start.")
+                .await?;
+        }
+        autojoin::StartPlan::Record(raw) => {
+            let (_, response) = start_listening(
+                &state,
+                ctx.serenity_context(),
+                guild_id,
+                ChannelId::new(raw),
+                ctx.channel_id(),
+                session_title,
+            )
+            .await;
+            ctx.say(response).await?;
+        }
+    }
+    Ok(())
+}
+
+struct Post {
+    content: String,
+    attachment: Option<(String, Vec<u8>)>,
+}
+
+/// Finish path wired to Discord, songbird and the Whisper queue. Used through `finish_session`.
+struct LiveFinish<'a> {
+    state: &'a Arc<BotState>,
+    sctx: &'a serenity::Context,
+}
+
+impl<'a> LiveFinish<'a> {
+    fn new(state: &'a Arc<BotState>, sctx: &'a serenity::Context) -> Self {
+        Self { state, sctx }
+    }
+}
+
+#[async_trait]
+impl FinishIo for LiveFinish<'_> {
+    async fn leave_voice(&self, guild_id: GuildId) -> Result<(), String> {
+        let Some(manager) = songbird::get(self.sctx).await else {
+            return Err("Voice client not initialised".to_string());
+        };
+        match timeout(LEAVE_VOICE_TIMEOUT, manager.remove(guild_id)).await {
+            // "Not connected" counts as success, for example after Discord dropped the session.
+            Ok(Ok(())) | Ok(Err(songbird::error::JoinError::NoCall)) => {
+                self.state.segments.remove(&guild_id);
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!("timed out after {LEAVE_VOICE_TIMEOUT:?}")),
         }
     }
 
-    Ok(())
+    async fn stop_capture(&self, guild_id: GuildId) {
+        let state = self.state;
+        if let Some(manager) = songbird::get(self.sctx).await
+            && let Some(call) = manager.get(guild_id)
+        {
+            // Stop receiving audio; with /stop the connection itself stays up.
+            call.lock().await.remove_all_global_events();
+        }
+        state.auto_calls.remove(&guild_id);
+        state.speaker_updates.clear();
+        state.clear_roster(guild_id).await;
+        if let Some((_, pipeline)) = state.pipelines.remove(&guild_id) {
+            pipeline.flush_all().await;
+        }
+        state.take_call_channel(guild_id);
+    }
+
+    async fn drain(&self) -> bool {
+        let drained = self.state.transcriber.drain(TRANSCRIBE_DRAIN_LIMIT).await;
+        if !drained {
+            tracing::warn!("Transcription queue did not drain before closing the session");
+        }
+        drained
+    }
+
+    async fn close_and_publish(&self, guild_id: GuildId, info: &SessionInfo) {
+        let summary = match self
+            .state
+            .caption_sink
+            .end_session(guild_id, info.voice_channel)
+        {
+            Ok(summary) => summary,
+            Err(err) => {
+                tracing::error!(?err, "Failed to finalize caption session");
+                None
+            }
+        };
+        self.state.metrics.record_session_completed();
+        let Some(summary) = summary else {
+            return;
+        };
+        for post in transcript_posts(self.state, &summary).await {
+            post_to_channel(self.sctx, info.text_channel, post).await;
+        }
+    }
+}
+
+/// Takes the guild lock, then finishes the session. For callers that do not hold it already.
+async fn finish_locked(
+    state: Arc<BotState>,
+    sctx: serenity::Context,
+    guild_id: GuildId,
+    leave: bool,
+) -> FinishOutcome {
+    let lock = state.guild_lock(guild_id);
+    let _guard = lock.lock().await;
+    let io = LiveFinish::new(&state, &sctx);
+    finish_session(&io, &state.sessions, guild_id, leave).await
+}
+
+/// Builds the transcript upload and the summary message that follow a finished session.
+async fn transcript_posts(state: &BotState, summary: &SessionSummary) -> Vec<Post> {
+    let mut posts = Vec::new();
+    let label = transcript_label(summary);
+    if !transcript_has_lines(&summary.file_path) {
+        posts.push(Post {
+            content: format!("No speech was captured in {label}, so there is no summary."),
+            attachment: None,
+        });
+        return posts;
+    }
+    let summarizer = state.summarizer();
+    let should_upload_transcript = summarizer.is_none() || state.include_transcripts_with_summary();
+
+    if should_upload_transcript {
+        match std::fs::read_to_string(&summary.file_path) {
+            Ok(contents) => {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) {
+                    let minified = serde_json::to_string(&json).unwrap_or(contents);
+                    posts.push(Post {
+                        content: format!("{} ({})", label, summary.duration_hms()),
+                        attachment: Some((format!("{}.json", label), minified.into_bytes())),
+                    });
+                } else {
+                    tracing::warn!("Failed to parse caption JSON before upload");
+                }
+            }
+            Err(err) => {
+                tracing::error!(?err, "Failed reading caption file for upload")
+            }
+        }
+    } else {
+        tracing::info!(
+            %label,
+            "Skipping transcript upload because INCLUDE_TRANSCRIPTS_WITH_SUMMARY is disabled"
+        );
+    }
+
+    if let Some(summarizer) = summarizer {
+        match summarizer
+            .summarize_transcript(&summary.file_path, &label)
+            .await
+        {
+            Ok(text) => posts.push(Post {
+                content: format!("Summary for {}:\n{}", label, text),
+                attachment: None,
+            }),
+            Err(err) => tracing::error!(?err, "OpenAI transcript summary failed"),
+        }
+    }
+    posts
+}
+
+/// True when the caption file holds at least one transcribed line. Unreadable files count as
+/// non-empty so the normal path reports the real error.
+fn transcript_has_lines(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| {
+            json.get("transcriptions")?
+                .as_array()
+                .map(|a| !a.is_empty())
+        })
+        .unwrap_or(true)
+}
+
+fn is_bot_state(state: &serenity::model::prelude::VoiceState) -> bool {
+    state.member.as_ref().is_some_and(|member| member.user.bot)
+}
+
+/// Auto-join / auto-leave for the channels in `AUTO_JOIN_CHANNEL_IDS`. Runs one at a time per
+/// guild and re-reads the cache under the lock, so bursts of events cannot double-join or
+/// double-leave.
+async fn auto_reconcile(
+    state: Arc<BotState>,
+    ctx: serenity::Context,
+    guild_id: GuildId,
+    event_channel: Option<ChannelId>,
+) {
+    if state.sessions.finishing_text_channel(guild_id).is_some() {
+        // A finish is already running; do not queue behind it.
+        return;
+    }
+    let lock = state.guild_lock(guild_id);
+    let _guard = lock.lock().await;
+
+    let bot_id = ctx.cache.current_user().id;
+    // Where the bot really is: the cache voice state, else the voice client's own connection.
+    let connected_channel = bot_channel(&ctx, guild_id).await;
+    let (action, call_channel) = {
+        let Some(guild) = ctx.cache.guild(guild_id) else {
+            return;
+        };
+        let tracked = state
+            .active_calls
+            .get(&guild_id)
+            .map(|entry| *entry.value());
+        let bot_call = tracked.or(connected_channel);
+        let origin = match (tracked, state.auto_calls.get(&guild_id).map(|e| *e.value())) {
+            (None, _) => autojoin::CallOrigin::Untracked,
+            (Some(t), Some(a)) if t == a => autojoin::CallOrigin::Auto,
+            _ => autojoin::CallOrigin::Manual,
+        };
+        let humans_in = |channel: u64| {
+            guild
+                .voice_states
+                .values()
+                .filter(|s| {
+                    s.channel_id.map(ChannelId::get) == Some(channel)
+                        && s.user_id != bot_id
+                        && !is_bot_state(s)
+                })
+                .count()
+        };
+        let action = autojoin::decide(
+            &state.auto_join_channels,
+            bot_call.map(ChannelId::get),
+            origin,
+            humans_in,
+            event_channel.map(ChannelId::get),
+        );
+        (action, bot_call)
+    };
+
+    match action {
+        autojoin::AutoAction::None => {}
+        autojoin::AutoAction::Join(raw) => {
+            let channel = ChannelId::new(raw);
+            tracing::info!(%guild_id, %channel, "Auto-join: first human entered watched channel");
+            // The voice channel's own text chat gets the announcement, transcript and summary.
+            let (joined, message) =
+                start_listening(&state, &ctx, guild_id, channel, channel, None).await;
+            if joined {
+                state.auto_calls.insert(guild_id, channel);
+            } else {
+                // Drop any half-open voice connection so a later attempt starts clean.
+                if let Some(manager) = songbird::get(&ctx).await {
+                    let _ = manager.remove(guild_id).await;
+                }
+                tracing::warn!(%guild_id, %channel, %message, "Auto-join failed");
+            }
+            post_to_channel(
+                &ctx,
+                channel,
+                Post {
+                    content: message,
+                    attachment: None,
+                },
+            )
+            .await;
+        }
+        autojoin::AutoAction::Leave => {
+            let Some(channel) = call_channel else {
+                return;
+            };
+            tracing::info!(%guild_id, %channel, "Auto-leave: channel has no humans left");
+            let io = LiveFinish::new(&state, &ctx);
+            finish_session(&io, &state.sessions, guild_id, true).await;
+        }
+    }
+}
+
+/// Posts to a channel's chat (a voice channel has its own text chat).
+async fn post_to_channel(ctx: &serenity::Context, channel: ChannelId, post: Post) {
+    use poise::serenity_prelude::{CreateAttachment, CreateMessage};
+    let mut message = CreateMessage::new().content(post.content);
+    if let Some((name, bytes)) = post.attachment {
+        message = message.add_file(CreateAttachment::bytes(bytes, name));
+    }
+    if let Err(err) = channel.send_message(&ctx.http, message).await {
+        tracing::warn!(?err, %channel, "Failed to post to channel");
+    }
+}
+
+/// Where the bot is connected in a guild, from the cache or the voice client.
+async fn bot_channel(ctx: &serenity::Context, guild_id: GuildId) -> Option<ChannelId> {
+    let bot_id = ctx.cache.current_user().id;
+    let cached = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|guild| guild.voice_states.get(&bot_id).and_then(|s| s.channel_id));
+    if cached.is_some() {
+        return cached;
+    }
+    let call = songbird::get(ctx).await?.get(guild_id)?;
+    let guard = call.lock().await;
+    guard
+        .current_channel()
+        .map(|channel| ChannelId::new(channel.0.get()))
+}
+
+async fn current_phase(
+    state: &BotState,
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+) -> autojoin::Phase {
+    if let Some(channel) = state.active_calls.get(&guild_id).map(|e| e.value().get()) {
+        return autojoin::Phase::Recording(channel);
+    }
+    match bot_channel(ctx, guild_id).await {
+        Some(channel) => autojoin::Phase::Paused(channel.get()),
+        None => autojoin::Phase::Disconnected,
+    }
+}
+
+/// Safety net for missed voice events: re-checks every guild on a timer so a bot left alone in a
+/// channel still leaves.
+async fn auto_sweep(state: Arc<BotState>, ctx: serenity::Context) {
+    let interval = parse_sweep_interval(env::var("AUTO_SWEEP_SECS").ok().as_deref());
+    tracing::info!(
+        interval_secs = interval.as_secs(),
+        "Auto-leave sweep running"
+    );
+    loop {
+        tokio::time::sleep(interval).await;
+        for guild_id in ctx.cache.guilds() {
+            auto_reconcile(Arc::clone(&state), ctx.clone(), guild_id, None).await;
+        }
+    }
 }
 
 #[poise::command(slash_command)]
@@ -859,4 +1308,17 @@ async fn download_model_via_http(config: &BotConfig) -> anyhow::Result<()> {
 
 fn model_download_url(model_name: &str) -> String {
     format!("{WHISPER_CPP_BASE_URL}/ggml-{model_name}.bin?download=1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_interval_defaults_to_15_seconds_and_has_a_floor() {
+        assert_eq!(parse_sweep_interval(None), Duration::from_secs(15));
+        assert_eq!(parse_sweep_interval(Some("junk")), Duration::from_secs(15));
+        assert_eq!(parse_sweep_interval(Some("30")), Duration::from_secs(30));
+        assert_eq!(parse_sweep_interval(Some("1")), Duration::from_secs(5));
+    }
 }

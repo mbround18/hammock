@@ -2,7 +2,11 @@ use std::{
     ffi::CStr,
     os::raw::{c_char, c_void},
     path::PathBuf,
-    sync::{Arc, Once},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -35,14 +39,34 @@ pub struct TranscriptionJob {
 #[derive(Clone)]
 pub struct TranscriptionHandle {
     tx: mpsc::Sender<TranscriptionJob>,
+    /// Jobs submitted and not yet written to a caption file.
+    pending: Arc<AtomicUsize>,
 }
 
 impl TranscriptionHandle {
     pub async fn submit(&self, job: TranscriptionJob) -> anyhow::Result<()> {
-        self.tx
-            .send(job)
-            .await
-            .context("transcription queue dropped")
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if let Err(err) = self.tx.send(job).await {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(err).context("transcription queue dropped");
+        }
+        Ok(())
+    }
+
+    /// Waits until every submitted job has been transcribed and written, or `limit` passes.
+    /// Returns whether the queue drained. Called before a caption session is closed so late lines
+    /// are not written into a new, orphaned session file.
+    /// shortcut: the count is global, not per guild, so a busy second guild only delays this up to
+    /// `limit`; make it per guild if hammock ever serves several guilds at once.
+    pub async fn drain(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        true
     }
 }
 
@@ -78,6 +102,8 @@ pub fn spawn_worker(
             .context("loading Whisper model")?,
     );
 
+    let pending = Arc::new(AtomicUsize::new(0));
+    let worker_pending = Arc::clone(&pending);
     tokio::spawn(async move {
         let metrics = Arc::clone(&metrics);
         while let Some(job) = rx.recv().await {
@@ -96,10 +122,11 @@ pub fn spawn_worker(
             {
                 tracing::error!("transcription task join error: {err}");
             }
+            worker_pending.fetch_sub(1, Ordering::SeqCst);
         }
     });
 
-    Ok(TranscriptionHandle { tx })
+    Ok(TranscriptionHandle { tx, pending })
 }
 
 fn transcribe_and_write(
